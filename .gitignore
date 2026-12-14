@@ -1,0 +1,5 @@
+build/
+qwen35-cuda
+*.gguf
+*.log
+*.o
