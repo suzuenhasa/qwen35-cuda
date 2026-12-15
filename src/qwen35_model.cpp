@@ -249,39 +249,40 @@ bool Qwen35Model::load(const std::string& gguf_path, int max_ctx,
         alloc_gpu(d_trace_b_,             (size_t)n_recr_layers_ * MAX_BATCH * cfg_.ssm_n_v_heads);
     }
 
-    alloc_gpu(d_x_,          (size_t)MAX_BATCH * cfg_.hidden_size);
-    alloc_gpu(d_h_,          (size_t)MAX_BATCH * cfg_.hidden_size);
-    alloc_gpu(d_block_out_,  (size_t)MAX_BATCH * cfg_.hidden_size);
-    alloc_gpu(d_qkvz_,       (size_t)MAX_BATCH * (conv_dim + v_dim));
-    alloc_gpu(d_z_,          (size_t)MAX_BATCH * v_dim);
-    alloc_gpu(d_conv_out_,   (size_t)MAX_BATCH * conv_dim);
-    alloc_gpu(d_ba_,         (size_t)MAX_BATCH * (2 * cfg_.ssm_n_v_heads));
-    alloc_gpu(d_beta_raw_,   (size_t)MAX_BATCH * cfg_.ssm_n_v_heads);
-    alloc_gpu(d_alpha_raw_,  (size_t)MAX_BATCH * cfg_.ssm_n_v_heads);
-    alloc_gpu(d_gdn_q_,      (size_t)MAX_BATCH * k_dim);
-    alloc_gpu(d_gdn_k_,      (size_t)MAX_BATCH * k_dim);
-    alloc_gpu(d_gdn_beta_,   (size_t)MAX_BATCH * cfg_.ssm_n_v_heads);
-    alloc_gpu(d_gdn_gate_,   (size_t)MAX_BATCH * cfg_.ssm_n_v_heads);
-    alloc_gpu(d_gdn_out_,    (size_t)MAX_BATCH * v_dim);
-    alloc_gpu(d_attn_qfull_, (size_t)MAX_BATCH * (2 * q_dim));
-    alloc_gpu(d_attn_q_,     (size_t)MAX_BATCH * q_dim);
-    alloc_gpu(d_attn_gate_,  (size_t)MAX_BATCH * q_dim);
-    alloc_gpu(d_attn_k_,     (size_t)MAX_BATCH * kv_dim);
-    alloc_gpu(d_attn_v_,     (size_t)MAX_BATCH * kv_dim);
-    alloc_gpu(d_ff_gate_,    (size_t)MAX_BATCH * cfg_.ff_size);
-    alloc_gpu(d_ff_up_,      (size_t)MAX_BATCH * cfg_.ff_size);
+    int max_h_dim = std::max({cfg_.hidden_size, q_dim, v_dim});
+    alloc_gpu(d_x_,          (size_t)PREFILL_CHUNK * cfg_.hidden_size);
+    alloc_gpu(d_h_,          (size_t)PREFILL_CHUNK * max_h_dim);
+    alloc_gpu(d_block_out_,  (size_t)PREFILL_CHUNK * cfg_.hidden_size);
+    alloc_gpu(d_qkvz_,       (size_t)PREFILL_CHUNK * (conv_dim + v_dim));
+    alloc_gpu(d_z_,          (size_t)PREFILL_CHUNK * v_dim);
+    alloc_gpu(d_conv_out_,   (size_t)PREFILL_CHUNK * conv_dim);
+    alloc_gpu(d_ba_,         (size_t)PREFILL_CHUNK * (2 * cfg_.ssm_n_v_heads));
+    alloc_gpu(d_beta_raw_,   (size_t)PREFILL_CHUNK * cfg_.ssm_n_v_heads);
+    alloc_gpu(d_alpha_raw_,  (size_t)PREFILL_CHUNK * cfg_.ssm_n_v_heads);
+    alloc_gpu(d_gdn_q_,      (size_t)PREFILL_CHUNK * k_dim);
+    alloc_gpu(d_gdn_k_,      (size_t)PREFILL_CHUNK * k_dim);
+    alloc_gpu(d_gdn_beta_,   (size_t)PREFILL_CHUNK * cfg_.ssm_n_v_heads);
+    alloc_gpu(d_gdn_gate_,   (size_t)PREFILL_CHUNK * cfg_.ssm_n_v_heads);
+    alloc_gpu(d_gdn_out_,    (size_t)PREFILL_CHUNK * v_dim);
+    alloc_gpu(d_attn_qfull_, (size_t)PREFILL_CHUNK * (2 * q_dim));
+    alloc_gpu(d_attn_q_,     (size_t)PREFILL_CHUNK * q_dim);
+    alloc_gpu(d_attn_gate_,  (size_t)PREFILL_CHUNK * q_dim);
+    alloc_gpu(d_attn_k_,     (size_t)PREFILL_CHUNK * kv_dim);
+    alloc_gpu(d_attn_v_,     (size_t)PREFILL_CHUNK * kv_dim);
+    alloc_gpu(d_ff_gate_,    (size_t)PREFILL_CHUNK * cfg_.ff_size);
+    alloc_gpu(d_ff_up_,      (size_t)PREFILL_CHUNK * cfg_.ff_size);
     int max_q8_k = std::max({cfg_.hidden_size, cfg_.ff_size, q_dim, v_dim});
     alloc_gpu(d_q8_,         (size_t)MAX_BATCH * (max_q8_k / 32));
     alloc_gpu(d_logits_,     (size_t)MAX_BATCH * cfg_.vocab_size);
     alloc_gpu(d_argmax_,     (size_t)MAX_BATCH);
     alloc_gpu(d_draft_out_,  (size_t)MAX_BATCH);
     alloc_gpu(d_pos_,        1);
-    alloc_gpu(d_tok_in_,     (size_t)MAX_BATCH);
+    alloc_gpu(d_tok_in_,     (size_t)PREFILL_CHUNK);
 
-    CUDA_CHECK(cudaHostAlloc(&h_embd_pin_,   (size_t)MAX_BATCH * cfg_.hidden_size * sizeof(float), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_embd_pin_,   (size_t)PREFILL_CHUNK * cfg_.hidden_size * sizeof(float), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_argmax_pin_, (size_t)MAX_BATCH * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_pos_pin_,    sizeof(int32_t), cudaHostAllocDefault));
-    CUDA_CHECK(cudaHostAlloc(&h_tok_pin_,    (size_t)MAX_BATCH * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_tok_pin_,    (size_t)PREFILL_CHUNK * sizeof(int32_t), cudaHostAllocDefault));
 
     size_t vf = 0, vt = 0;
     CUDA_CHECK(cudaMemGetInfo(&vf, &vt));
@@ -326,8 +327,17 @@ void Qwen35Model::run_layers_body(int M, bool only_last_logits, bool save_trace,
     int kv_dim   = cfg_.n_kv_heads * cfg_.head_dim;
     int H_v      = cfg_.ssm_n_v_heads;
 
-    // Layer 0 initial RMSNorm + inline Q8_1 quantization
-    q35::rmsnorm_q8(d_x_, (const float*)layers_[0].attn_norm.ptr, nullptr, d_q8_, M, D, cfg_.rms_eps, stream_);
+    // Use Turing FP16 Tensor Cores (HMMA via cuBLAS) for prefill batches (M > MAX_BATCH),
+    // and our zero-overhead BCF SoA __dp4a kernels (CUDA Graph compatible!) for M <= MAX_BATCH!
+    const bool use_tc = (M > MAX_BATCH);
+    auto lin = [&](const DeviceTensor& W, const float* xf, const block_q8_1* xq, float* y) {
+        if (use_tc) q35::linear_forward_tc(W, xf, y, M, stream_);
+        else        q35::linear_forward(W, xf, xq, y, M, stream_);
+    };
+
+    // Layer 0 initial RMSNorm (+ inline Q8_1 for decode/verify, or FP32 -> d_h_ for Tensor-Core prefill)
+    q35::rmsnorm_q8(d_x_, (const float*)layers_[0].attn_norm.ptr,
+                    use_tc ? d_h_ : nullptr, use_tc ? nullptr : d_q8_, M, D, cfg_.rms_eps, stream_);
 
     for (int il = 0; il < cfg_.n_layers; ++il) {
         const auto& L = layers_[il];
@@ -343,21 +353,21 @@ void Qwen35Model::run_layers_body(int M, bool only_last_logits, bool save_trace,
             int z_stride = 0, z_off = 0;
 
             if (L.wqkv_z.ptr) {
-                q35::linear_forward(L.wqkv_z, nullptr, d_q8_, d_qkvz_, M, stream_);
+                lin(L.wqkv_z, d_h_, d_q8_, d_qkvz_);
                 qkv_src = d_qkvz_; qkv_stride = conv_dim + v_dim;
                 z_src   = d_qkvz_; z_stride   = conv_dim + v_dim; z_off = conv_dim;
             } else {
-                q35::linear_forward(L.wqkv,      nullptr, d_q8_, d_qkvz_, M, stream_);
-                q35::linear_forward(L.wqkv_gate, nullptr, d_q8_, d_z_,    M, stream_);
+                lin(L.wqkv,      d_h_, d_q8_, d_qkvz_);
+                lin(L.wqkv_gate, d_h_, d_q8_, d_z_);
                 qkv_src = d_qkvz_; qkv_stride = conv_dim;
                 z_src   = d_z_;    z_stride   = v_dim; z_off = 0;
             }
 
             if (L.ssm_beta_alpha.ptr) {
-                q35::linear_forward(L.ssm_beta_alpha, nullptr, d_q8_, d_ba_, M, stream_);
+                lin(L.ssm_beta_alpha, d_h_, d_q8_, d_ba_);
             } else {
-                q35::linear_forward(L.ssm_beta,  nullptr, d_q8_, d_beta_raw_,  M, stream_);
-                q35::linear_forward(L.ssm_alpha, nullptr, d_q8_, d_alpha_raw_, M, stream_);
+                lin(L.ssm_beta,  d_h_, d_q8_, d_beta_raw_);
+                lin(L.ssm_alpha, d_h_, d_q8_, d_alpha_raw_);
             }
 
             if (save_trace && d_trace_qkv_pre_) {
@@ -396,10 +406,11 @@ void Qwen35Model::run_layers_body(int M, bool only_last_logits, bool save_trace,
                                     d_gdn_gate_, d_gdn_beta_, ssm_state, d_gdn_out_,
                                     M, cfg_.ssm_n_k_heads, H_v, cfg_.ssm_state_size, stream_);
 
-            // Qwen3.5 SiLU(z) gated RMSNorm + inline Q8_1 quantization directly into d_q8_!
+            // Qwen3.5 SiLU(z) gated RMSNorm -> d_h_ (TC prefill) or inline Q8_1 d_q8_ (decode/verify)
             q35::gdn_norm_silu_gate_q8(d_gdn_out_, (const float*)L.ssm_norm.ptr, z_src, z_stride, z_off,
-                                       nullptr, d_q8_, M, H_v, cfg_.ssm_state_size, cfg_.rms_eps, stream_);
-            q35::linear_forward(L.ssm_out, nullptr, d_q8_, d_block_out_, M, stream_);
+                                       use_tc ? d_h_ : nullptr, use_tc ? nullptr : d_q8_,
+                                       M, H_v, cfg_.ssm_state_size, cfg_.rms_eps, stream_);
+            lin(L.ssm_out, d_h_, d_q8_, d_block_out_);
         } else {
             int fidx = layer_to_full_idx_[il];
             int8_t* kc = d_k_cache_i8_ + (size_t)fidx * max_ctx_ * kv_dim;
@@ -407,9 +418,9 @@ void Qwen35Model::run_layers_body(int M, bool only_last_logits, bool save_trace,
             int8_t* vc = d_v_cache_i8_ + (size_t)fidx * max_ctx_ * kv_dim;
             half*   vs = d_v_scale_    + (size_t)fidx * max_ctx_ * cfg_.n_kv_heads;
 
-            q35::linear_forward(L.wq, nullptr, d_q8_, d_attn_qfull_, M, stream_);
-            q35::linear_forward(L.wk, nullptr, d_q8_, d_attn_k_,     M, stream_);
-            q35::linear_forward(L.wv, nullptr, d_q8_, d_attn_v_,     M, stream_);
+            lin(L.wq, d_h_, d_q8_, d_attn_qfull_);
+            lin(L.wk, d_h_, d_q8_, d_attn_k_);
+            lin(L.wv, d_h_, d_q8_, d_attn_v_);
 
             q35::attn_q_split_norm_rope(d_attn_qfull_, (const float*)L.attn_q_norm.ptr,
                                         d_attn_q_, d_attn_gate_, M, d_pos_,
@@ -419,27 +430,32 @@ void Qwen35Model::run_layers_body(int M, bool only_last_logits, bool save_trace,
                                             kc, ks, vc, vs, M, d_pos_,
                                             cfg_.n_kv_heads, cfg_.head_dim, cfg_.rope_dims,
                                             cfg_.rope_theta, cfg_.rms_eps, stream_);
-            // 4-Warp Shared-KV INT8 GQA + sigmoid output gate + inline Q8_1 quantization directly into d_q8_!
+            // 4-Warp Shared-KV INT8 GQA + sigmoid output gate -> d_h_ (TC) or inline Q8_1 (decode)
             q35::attn_gqa_gated_i8_q8(d_attn_q_, kc, ks, vc, vs, d_attn_gate_,
-                                      nullptr, d_q8_, M, d_pos_,
-                                      cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim, stream_);
-            q35::linear_forward(L.wo, nullptr, d_q8_, d_block_out_, M, stream_);
+                                      use_tc ? d_h_ : nullptr, use_tc ? nullptr : d_q8_,
+                                      M, d_pos_, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim, stream_);
+            lin(L.wo, d_h_, d_q8_, d_block_out_);
         }
 
-        // Fused Attn Residual Add + Post-Attn RMSNorm + inline Q8_1 quantization!
+        // Fused Attn Residual Add + Post-Attn RMSNorm
         q35::add_rmsnorm_q8(d_x_, d_block_out_, (const float*)L.attn_post_norm.ptr,
-                            nullptr, d_q8_, M, D, cfg_.rms_eps, stream_);
+                            use_tc ? d_h_ : nullptr, use_tc ? nullptr : d_q8_, M, D, cfg_.rms_eps, stream_);
 
-        // Dense SwiGLU FFN with inline Q8_1 quantization (zero intermediate FP32 store/load!)
-        q35::linear_forward(L.ffn_gate, nullptr, d_q8_, d_ff_gate_, M, stream_);
-        q35::linear_forward(L.ffn_up,   nullptr, d_q8_, d_ff_up_,   M, stream_);
-        q35::silu_mul_q8(d_ff_gate_, d_ff_up_, d_q8_, M, cfg_.ff_size, stream_);
-        q35::linear_forward(L.ffn_down, nullptr, d_q8_, d_block_out_, M, stream_);
+        // Dense SwiGLU FFN
+        lin(L.ffn_gate, d_h_, d_q8_, d_ff_gate_);
+        lin(L.ffn_up,   d_h_, d_q8_, d_ff_up_);
+        if (use_tc) {
+            q35::silu_mul_f32(d_ff_gate_, d_ff_up_, d_ff_gate_, M, cfg_.ff_size, stream_);
+            q35::linear_forward_tc(L.ffn_down, d_ff_gate_, d_block_out_, M, stream_);
+        } else {
+            q35::silu_mul_q8(d_ff_gate_, d_ff_up_, d_q8_, M, cfg_.ff_size, stream_);
+            q35::linear_forward(L.ffn_down, nullptr, d_q8_, d_block_out_, M, stream_);
+        }
 
-        // Fused FFN Residual Add + Next Layer's Attn RMSNorm (or Final Output Norm!) + inline Q8_1!
+        // Fused FFN Residual Add + Next Layer's Attn RMSNorm (or Final Output Norm!)
         if (il + 1 < cfg_.n_layers) {
             q35::add_rmsnorm_q8(d_x_, d_block_out_, (const float*)layers_[il + 1].attn_norm.ptr,
-                                nullptr, d_q8_, M, D, cfg_.rms_eps, stream_);
+                                use_tc ? d_h_ : nullptr, use_tc ? nullptr : d_q8_, M, D, cfg_.rms_eps, stream_);
         } else if (compute_logits) {
             if (only_last_logits && M > 1) {
                 q35::add_inplace(d_x_, d_block_out_, M * D, stream_);
@@ -669,11 +685,11 @@ std::vector<int32_t> Qwen35Model::generate_solo(const std::vector<int32_t>& prom
     std::vector<float> h_logits;
     if (opts.temperature > 1e-5f) h_logits.resize(cfg_.vocab_size);
 
-    // 1. PREFILL (chunked by MAX_BATCH = 8)
+    // 1. PREFILL (chunked by PREFILL_CHUNK = 256 using Turing FP16 Tensor Cores!)
     double t_pf0 = now_ms();
     int pos = 0, n_prompt = (int)prompt_tokens.size();
     while (pos < n_prompt) {
-        int chunk = std::min(MAX_BATCH, n_prompt - pos);
+        int chunk = std::min(PREFILL_CHUNK, n_prompt - pos);
         bool is_last = (pos + chunk == n_prompt);
         std::vector<int32_t> sub(prompt_tokens.begin() + pos, prompt_tokens.begin() + pos + chunk);
         forward(sub, pos, /*only_last_logits=*/true, /*save_replay_trace=*/false,
@@ -742,11 +758,11 @@ std::vector<int32_t> Qwen35Model::generate_speculative(Qwen35Model& draft,
     reset_state();
     draft.reset_state();
 
-    // 1. PREFILL BOTH Target (9B) and Draft (0.8B)
+    // 1. PREFILL BOTH Target (9B) and Draft (0.8B) using Turing FP16 Tensor Cores!
     double t_pf0 = now_ms();
     int pos = 0, n_prompt = (int)prompt_tokens.size();
     while (pos < n_prompt) {
-        int chunk = std::min(MAX_BATCH, n_prompt - pos);
+        int chunk = std::min(PREFILL_CHUNK, n_prompt - pos);
         bool is_last = (pos + chunk == n_prompt);
         std::vector<int32_t> sub(prompt_tokens.begin() + pos, prompt_tokens.begin() + pos + chunk);
         forward(sub, pos, /*only_last_logits=*/true, false, /*compute_logits=*/is_last, /*compute_argmax=*/is_last);

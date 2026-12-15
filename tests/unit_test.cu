@@ -83,6 +83,66 @@ static bool test_matmul(GGMLType type, const char* name, int M, int N, int K, fl
     return ok;
 }
 
+static bool test_matmul_tc(GGMLType type, const char* name, int M, int N, int K, float tol) {
+    std::mt19937 rng(999 + (int)type * 31 + M);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    size_t row_bytes = ggml_row_nbytes(type, K);
+    std::vector<uint8_t> h_w(N * row_bytes);
+    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = (uint8_t)(rng() & 0xFF);
+    auto set_f16 = [](uint16_t& dst, float v) { __half h = __float2half(v); std::memcpy(&dst, &h, 2); };
+    if (type == GGML_TYPE_Q8_0) {
+        auto* b = (block_q8_0*)h_w.data();
+        for (size_t i = 0; i < h_w.size() / sizeof(block_q8_0); ++i) set_f16(b[i].d, 0.02f);
+    } else if (type == GGML_TYPE_IQ4_XS) {
+        auto* b = (block_iq4_xs*)h_w.data();
+        for (size_t i = 0; i < h_w.size() / sizeof(block_iq4_xs); ++i) set_f16(b[i].d, 0.02f);
+    } else if (type == GGML_TYPE_Q4_K) {
+        auto* b = (block_q4_K*)h_w.data();
+        for (size_t i = 0; i < h_w.size() / sizeof(block_q4_K); ++i) { set_f16(b[i].d, 0.02f); set_f16(b[i].dmin, 0.01f); }
+    } else if (type == GGML_TYPE_Q5_K) {
+        auto* b = (block_q5_K*)h_w.data();
+        for (size_t i = 0; i < h_w.size() / sizeof(block_q5_K); ++i) { set_f16(b[i].d, 0.02f); set_f16(b[i].dmin, 0.01f); }
+    } else if (type == GGML_TYPE_Q6_K) {
+        auto* b = (block_q6_K*)h_w.data();
+        for (size_t i = 0; i < h_w.size() / sizeof(block_q6_K); ++i) set_f16(b[i].d, 0.02f);
+    }
+
+    std::vector<float> h_x(M * K);
+    for (float& v : h_x) v = dist(rng);
+
+    std::vector<float> ref(M * N, 0.0f), w_row(K);
+    for (int n = 0; n < N; ++n) {
+        dequant_row_host(type, h_w.data() + (size_t)n * row_bytes, w_row.data(), K);
+        for (int m = 0; m < M; ++m) {
+            double s = 0.0;
+            for (int k = 0; k < K; ++k) s += (double)h_x[m * K + k] * (double)w_row[k];
+            ref[m * N + n] = (float)s;
+        }
+    }
+
+    void* d_w = nullptr;
+    float *d_x = nullptr, *d_y = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y, M * N * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    DeviceTensor W{d_w, type, K, N, 1, h_w.size()};
+    q35::linear_forward_tc(W, d_x, d_y, M, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> got(M * N);
+    CUDA_CHECK(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_y);
+
+    float err = rel_l2(got, ref);
+    bool ok = err < tol;
+    std::printf("  [TC-HMMA %-6s M=%d N=%d K=%d] rel_L2 = %.6f -> %s\n", name, M, N, K, err, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_embed_lookup_gpu(GGMLType type, const char* name) {
     int V = 32, D = 512, M = 4;
     size_t row_bytes = ggml_row_nbytes(type, D);
@@ -272,6 +332,11 @@ int main() {
         ok &= test_matmul(GGML_TYPE_Q8_0,   "Q8_0",   M, 64, 512, 0.015f);
         ok &= test_matmul(GGML_TYPE_IQ4_XS, "IQ4_XS", M, 64, 512, 0.015f);
     }
+    ok &= test_matmul_tc(GGML_TYPE_Q4_K,   "Q4_K",   64, 128, 512, 0.002f);
+    ok &= test_matmul_tc(GGML_TYPE_Q5_K,   "Q5_K",   64, 128, 512, 0.002f);
+    ok &= test_matmul_tc(GGML_TYPE_Q6_K,   "Q6_K",   64, 128, 512, 0.002f);
+    ok &= test_matmul_tc(GGML_TYPE_Q8_0,   "Q8_0",   64, 128, 512, 0.002f);
+    ok &= test_matmul_tc(GGML_TYPE_IQ4_XS, "IQ4_XS", 64, 128, 512, 0.002f);
     ok &= test_embed_lookup_gpu(GGML_TYPE_Q6_K, "Q6_K");
     ok &= test_embed_lookup_gpu(GGML_TYPE_Q4_K, "Q4_K");
     ok &= test_deltanet_m6_equivalence();

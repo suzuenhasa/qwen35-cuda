@@ -1,4 +1,5 @@
 #include "kernels.cuh"
+#include <cublas_v2.h>
 #include <cmath>
 #include <cfloat>
 #include <type_traits>
@@ -734,7 +735,7 @@ __global__ void add_rmsnorm_q8_kernel(float* __restrict__ x,
         int i = b * 32 + lane;
         float h = xr[i] * scale * gamma[i];
         if (yr) yr[i] = h;
-        warp_store_q8_1(h, &qrow[b], lane);
+        if (out_q8) warp_store_q8_1(h, &qrow[b], lane);
     }
 }
 
@@ -756,6 +757,143 @@ __global__ void silu_mul_q8_kernel(const float* __restrict__ gate,
     float g = gate[idx];
     float v = (g / (1.0f + expf(-g))) * up[idx];
     warp_store_q8_1(v, &out_q8[(size_t)m * nb + blk], lane);
+}
+
+__global__ void silu_mul_f32_kernel(const float* __restrict__ gate,
+                                    const float* __restrict__ up,
+                                    float* __restrict__ out,
+                                    int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) {
+        float g = gate[i];
+        out[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+
+// =========================================================================
+// 4b. Vectorized Dequantize-to-FP16 Kernels for Turing Tensor-Core Prefill
+// =========================================================================
+__global__ void f32_to_f16_kernel(const float* __restrict__ src, half* __restrict__ dst, int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) dst[i] = __float2half(src[i]);
+}
+
+__global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ src, half* __restrict__ dst, int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) dst[i] = __float2half(bf16_u16_to_f32(src[i]));
+}
+
+// 1 warp (32 lanes) per Q4_K superblock (256 weights) -> 100% coalesced 32-lane half stores!
+__global__ void dequant_q4_K_to_f16_kernel(const block_q4_K* __restrict__ W, half* __restrict__ out,
+                                           int n_rows, int nb_row) {
+    int sb_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    int total_sb = n_rows * nb_row;
+    if (sb_idx >= total_sb) return;
+    int lane = threadIdx.x;
+    const block_q4_K& w = W[sb_idx];
+    float d    = half_u16_to_f32(w.d);
+    float dmin = half_u16_to_f32(w.dmin);
+    half* dst  = out + (size_t)sb_idx * 256;
+
+    #pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        uint8_t sc0, m0, sc1, m1;
+        get_scale_min_k4_dev(pair * 2,     w.scales, sc0, m0);
+        get_scale_min_k4_dev(pair * 2 + 1, w.scales, sc1, m1);
+        float d0 = d * (float)sc0, dm0 = dmin * (float)m0;
+        float d1 = d * (float)sc1, dm1 = dmin * (float)m1;
+        uint8_t q = w.qs[pair * 32 + lane];
+        dst[pair * 64 + lane]      = __float2half(d0 * (float)(q & 0xF) - dm0);
+        dst[pair * 64 + 32 + lane] = __float2half(d1 * (float)(q >> 4)  - dm1);
+    }
+}
+
+__global__ void dequant_q5_K_to_f16_kernel(const block_q5_K* __restrict__ W, half* __restrict__ out,
+                                           int n_rows, int nb_row) {
+    int sb_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    int total_sb = n_rows * nb_row;
+    if (sb_idx >= total_sb) return;
+    int lane = threadIdx.x;
+    const block_q5_K& w = W[sb_idx];
+    float d    = half_u16_to_f32(w.d);
+    float dmin = half_u16_to_f32(w.dmin);
+    uint8_t qh = w.qh[lane];
+    half* dst  = out + (size_t)sb_idx * 256;
+
+    #pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        int ib0 = pair * 2, ib1 = ib0 + 1;
+        uint8_t sc0, m0, sc1, m1;
+        get_scale_min_k4_dev(ib0, w.scales, sc0, m0);
+        get_scale_min_k4_dev(ib1, w.scales, sc1, m1);
+        float d0 = d * (float)sc0, dm0 = dmin * (float)m0;
+        float d1 = d * (float)sc1, dm1 = dmin * (float)m1;
+        uint8_t q = w.qs[pair * 32 + lane];
+        int v0 = (q & 0xF) + ((qh & (1u << ib0)) ? 16 : 0);
+        int v1 = (q >> 4)  + ((qh & (1u << ib1)) ? 16 : 0);
+        dst[pair * 64 + lane]      = __float2half(d0 * (float)v0 - dm0);
+        dst[pair * 64 + 32 + lane] = __float2half(d1 * (float)v1 - dm1);
+    }
+}
+
+__global__ void dequant_q6_K_to_f16_kernel(const block_q6_K* __restrict__ W, half* __restrict__ out,
+                                           int n_rows, int nb_row) {
+    int sb_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    int total_sb = n_rows * nb_row;
+    if (sb_idx >= total_sb) return;
+    int lane = threadIdx.x;
+    int h16  = lane >> 4;
+    const block_q6_K& w = W[sb_idx];
+    float d = half_u16_to_f32(load_u16_u(&w.d));
+    half* dst = out + (size_t)sb_idx * 256;
+
+    #pragma unroll
+    for (int half_i = 0; half_i < 2; ++half_i) {
+        uint8_t qh = w.qh[half_i * 32 + lane];
+        #pragma unroll
+        for (int p1 = 0; p1 < 2; ++p1) {
+            int ib0 = half_i * 4 + p1;
+            int ib1 = ib0 + 2;
+            uint8_t ql = w.ql[half_i * 64 + p1 * 32 + lane];
+            int q0 = ((ql & 0xF) | (((qh >> (p1 * 2))       & 3) << 4)) - 32;
+            int q1 = ((ql >> 4)  | (((qh >> ((p1 + 2) * 2)) & 3) << 4)) - 32;
+            float d0 = d * (float)w.scales[ib0 * 2 + h16];
+            float d1 = d * (float)w.scales[ib1 * 2 + h16];
+            dst[half_i * 128 + p1 * 32 + lane]       = __float2half(d0 * (float)q0);
+            dst[half_i * 128 + (p1 + 2) * 32 + lane] = __float2half(d1 * (float)q1);
+        }
+    }
+}
+
+__global__ void dequant_q8_0_to_f16_kernel(const block_q8_0* __restrict__ W, half* __restrict__ out,
+                                           int n_rows, int nb_row) {
+    int b_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    int total_b = n_rows * nb_row;
+    if (b_idx >= total_b) return;
+    int lane = threadIdx.x;
+    const block_q8_0& w = W[b_idx];
+    float d = half_u16_to_f32(load_u16_u(&w.d));
+    out[(size_t)b_idx * 32 + lane] = __float2half(d * (float)w.qs[lane]);
+}
+
+__global__ void dequant_iq4_xs_to_f16_kernel(const block_iq4_xs* __restrict__ W, half* __restrict__ out,
+                                             int n_rows, int nb_row) {
+    int sb_idx = blockIdx.x * blockDim.y + threadIdx.y;
+    int total_sb = n_rows * nb_row;
+    if (sb_idx >= total_sb) return;
+    int lane = threadIdx.x;
+    const block_iq4_xs& w = W[sb_idx];
+    float d = half_u16_to_f32(w.d);
+    half* dst = out + (size_t)sb_idx * 256;
+
+    #pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+        int ls = ((w.scales_l[ib >> 1] >> (4 * (ib & 1))) & 0xF) | (((w.scales_h >> (2 * ib)) & 3) << 4);
+        float dl = d * (float)(ls - 32);
+        uint8_t qb = w.qs[ib * 16 + (lane & 15)];
+        int q = (lane < 16) ? (qb & 0xF) : (qb >> 4);
+        dst[ib * 32 + lane] = __float2half(dl * (float)c_kvalues_iq4nl[q]);
+    }
 }
 
 // =========================================================================
@@ -1376,6 +1514,107 @@ void linear_forward(const DeviceTensor& W, const float* x_f32, const block_q8_1*
     }
 }
 
+void linear_forward_tc(const DeviceTensor& W, const float* x_f32,
+                       float* y, int M, cudaStream_t stream) {
+    // Shared lazy-initialized cuBLAS handle & compact FP16 tile scratch (~38 MiB total, shared across 9B & 0.8B!)
+    static cublasHandle_t s_cublas = nullptr;
+    static half*          s_w_f16  = nullptr;
+    static half*          s_x_f16  = nullptr;
+    static size_t         s_x_cap  = 0;
+    static constexpr size_t TC_W_ELEMS = 16ULL * 1024ULL * 1024ULL; // 16M halfs = 32 MiB
+
+    if (!s_cublas) {
+        cublasStatus_t st = cublasCreate(&s_cublas);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "[q35] cublasCreate failed (%d)\n", (int)st);
+            std::abort();
+        }
+        cublasSetMathMode(s_cublas, CUBLAS_TENSOR_OP_MATH);
+        CUDA_CHECK(cudaMalloc(&s_w_f16, TC_W_ELEMS * sizeof(half)));
+    }
+
+    int K = (int)W.ne0;
+    int N = (int)W.ne1;
+    size_t need_x = (size_t)M * (size_t)K;
+    if (need_x > s_x_cap) {
+        if (s_x_f16) cudaFree(s_x_f16);
+        s_x_cap = std::max(need_x, (size_t)256 * 12288);
+        CUDA_CHECK(cudaMalloc(&s_x_f16, s_x_cap * sizeof(half)));
+    }
+
+    cublasSetStream(s_cublas, stream);
+    f32_to_f16_kernel<<<(int)((need_x + 255) / 256), 256, 0, stream>>>(x_f32, s_x_f16, (int)need_x);
+
+    int max_rows = (int)(TC_W_ELEMS / (size_t)K);
+    int tile_n = std::min(N, (max_rows >= 64) ? (max_rows & ~63) : max_rows);
+    size_t row_bytes = ggml_row_nbytes(W.type, K);
+    const uint8_t* w_base = reinterpret_cast<const uint8_t*>(W.ptr);
+
+    float alpha = 1.0f, beta = 0.0f;
+    for (int n0 = 0; n0 < N; n0 += tile_n) {
+        int nt = std::min(tile_n, N - n0);
+        const uint8_t* w_src = w_base + (size_t)n0 * row_bytes;
+        const half* a_ptr = s_w_f16;
+
+        if (W.type == GGML_TYPE_Q4_K) {
+            int nb = K >> 8;
+            dim3 blk(32, 8);
+            dequant_q4_K_to_f16_kernel<<<(nt * nb + 7) / 8, blk, 0, stream>>>(
+                reinterpret_cast<const block_q4_K*>(w_src), s_w_f16, nt, nb);
+        } else if (W.type == GGML_TYPE_Q5_K) {
+            int nb = K >> 8;
+            dim3 blk(32, 8);
+            dequant_q5_K_to_f16_kernel<<<(nt * nb + 7) / 8, blk, 0, stream>>>(
+                reinterpret_cast<const block_q5_K*>(w_src), s_w_f16, nt, nb);
+        } else if (W.type == GGML_TYPE_Q6_K) {
+            int nb = K >> 8;
+            dim3 blk(32, 8);
+            dequant_q6_K_to_f16_kernel<<<(nt * nb + 7) / 8, blk, 0, stream>>>(
+                reinterpret_cast<const block_q6_K*>(w_src), s_w_f16, nt, nb);
+        } else if (W.type == GGML_TYPE_Q8_0) {
+            int nb = K >> 5;
+            dim3 blk(32, 8);
+            dequant_q8_0_to_f16_kernel<<<(nt * nb + 7) / 8, blk, 0, stream>>>(
+                reinterpret_cast<const block_q8_0*>(w_src), s_w_f16, nt, nb);
+        } else if (W.type == GGML_TYPE_IQ4_XS) {
+            int nb = K >> 8;
+            dim3 blk(32, 8);
+            dequant_iq4_xs_to_f16_kernel<<<(nt * nb + 7) / 8, blk, 0, stream>>>(
+                reinterpret_cast<const block_iq4_xs*>(w_src), s_w_f16, nt, nb);
+        } else if (W.type == GGML_TYPE_F16) {
+            a_ptr = reinterpret_cast<const half*>(w_src);
+        } else if (W.type == GGML_TYPE_F32) {
+            int tot = nt * K;
+            f32_to_f16_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const float*>(w_src), s_w_f16, tot);
+        } else if (W.type == GGML_TYPE_BF16) {
+            int tot = nt * K;
+            bf16_to_f16_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const uint16_t*>(w_src), s_w_f16, tot);
+        } else {
+            std::fprintf(stderr, "[q35] Unsupported TC weight type %d\n", (int)W.type);
+            std::abort();
+        }
+
+        // Row-major Y[M, N] = X[M, K] @ W[N, K]^T  <=>  Col-major C[nt, M] = A^T[nt, K] @ B[K, M]
+        cublasStatus_t st = cublasGemmEx(
+            s_cublas,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            nt, M, K,
+            &alpha,
+            a_ptr,   CUDA_R_16F, K,
+            s_x_f16, CUDA_R_16F, K,
+            &beta,
+            y + n0,  CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "[q35] cublasGemmEx failed (%d) nt=%d M=%d K=%d\n", (int)st, nt, M, K);
+            std::abort();
+        }
+    }
+}
+
 void linear_forward_auto(const DeviceTensor& W, const float* x_f32, block_q8_1* scratch_q8,
                          float* y, int M, cudaStream_t stream) {
     bool is_fp = (W.type == GGML_TYPE_F32 || W.type == GGML_TYPE_F16 || W.type == GGML_TYPE_BF16);
@@ -1416,6 +1655,11 @@ void silu_mul_q8(const float* gate, const float* up, block_q8_1* out_q8, int M, 
     dim3 block(32, 4);
     dim3 grid((nb + 3) / 4, M);
     silu_mul_q8_kernel<<<grid, block, 0, stream>>>(gate, up, out_q8, M, ff);
+}
+
+void silu_mul_f32(const float* gate, const float* up, float* out_f32, int M, int ff, cudaStream_t stream) {
+    int tot = M * ff;
+    silu_mul_f32_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(gate, up, out_f32, tot);
 }
 
 void gdn_conv1d_silu(const float* qkv_in, int stride_in, const float* conv_w,

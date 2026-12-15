@@ -4,7 +4,7 @@ CXX  := g++
 ARCH := -arch=sm_75
 CXXFLAGS := -O3 -std=c++17 -march=native -Wall -Wextra -Iinclude -I/usr/local/cuda/include -pthread
 NVCCFLAGS := -O3 -std=c++17 $(ARCH) -Iinclude --use_fast_math -Xcompiler "-Wall -Wextra -pthread"
-LDFLAGS := -L/usr/local/cuda/lib64 -lcudart -lpthread
+LDFLAGS := -L/usr/local/cuda/lib64 -lcudart -lcublas -lpthread
 
 OBJS := build/gguf.o build/tokenizer.o build/qwen35_model.o build/kernels.o build/main.o
 

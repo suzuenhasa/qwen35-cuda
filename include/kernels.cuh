@@ -29,9 +29,14 @@ namespace q35 {
 void quantize_f32_to_q8_1(const float* x, block_q8_1* y, int M, int K, cudaStream_t stream);
 
 // 2. Unified Quantized & FP MatMul: Y[M, N] = X[M, K] @ W[N, K]^T
-//    TILE_M = 1 (solo/draft), 4, or 8 (batched verify/prefill — unpack weight ONCE!)
+//    TILE_M = 1..7, 8 (solo/draft/verify — Turing __dp4a, unpack weight ONCE!)
 void linear_forward(const DeviceTensor& W, const float* x_f32, const block_q8_1* x_q8,
                     float* y, int M, cudaStream_t stream);
+
+// 2b. Turing FP16 Tensor-Core (HMMA via cuBLAS) Prefill MatMul for large M (M >= 16):
+//     Vectorized dequantize weight tiles -> FP16 + cublasGemmEx (FP16 in, FP32 acc/out).
+void linear_forward_tc(const DeviceTensor& W, const float* x_f32,
+                       float* y, int M, cudaStream_t stream);
 
 void linear_forward_auto(const DeviceTensor& W, const float* x_f32, block_q8_1* scratch_q8,
                          float* y, int M, cudaStream_t stream);
@@ -58,6 +63,10 @@ void add_inplace(float* x, const float* delta, int n, cudaStream_t stream);
 // Fused silu(gate) * up -> inline Q8_1 quantization (zero intermediate FP32 store/load!)
 void silu_mul_q8(const float* gate, const float* up, block_q8_1* out_q8,
                  int M, int ff, cudaStream_t stream);
+
+// FP32 silu(gate) * up -> out_f32 (supports in-place out_f32 == gate for Tensor-Core prefill!)
+void silu_mul_f32(const float* gate, const float* up, float* out_f32,
+                  int M, int ff, cudaStream_t stream);
 
 // 5. Gated DeltaNet Ops (75% of Qwen3.5 layers! Uses SiLU(z) gated RMSNorm!)
 void gdn_conv1d_silu(const float* qkv_in, int stride_in, const float* conv_w,

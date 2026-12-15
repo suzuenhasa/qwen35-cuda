@@ -280,6 +280,42 @@ int main(int argc, char** argv) {
                 }
             }
         }
+
+        // Long-Prompt Turing FP16 Tensor-Core Prefill Benchmark (pp512, pp1024, pp2048)!
+        std::printf("\n================ Long-Prompt Turing FP16 Tensor-Core Prefill ================\n");
+        std::string seed_para =
+            "In modern GPU inference, autoregressive decode is strictly bounded by GDDR6 memory bandwidth "
+            "because every generated token must stream all quantized weights from VRAM once, whereas prompt "
+            "prefill batches hundreds of input tokens into matrix-matrix multiplications that saturate Turing "
+            "FP16 Tensor Cores. Gated DeltaNet replaces 75 percent of quadratic softmax attention layers with "
+            "fixed-size recurrent state updates while preserving full gated attention every fourth layer. ";
+        auto seed_ids = target.tokenizer().encode(seed_para, false);
+        for (int target_len : {512, 1024, 2048}) {
+            std::vector<int32_t> long_ids;
+            long_ids.reserve(target_len);
+            while ((int)long_ids.size() < target_len) {
+                for (int32_t id : seed_ids) {
+                    if ((int)long_ids.size() >= target_len) break;
+                    long_ids.push_back(id);
+                }
+            }
+            Qwen35GenOptions po = bo;
+            po.max_tokens = 1;
+            po.use_graphs = true;
+            Qwen35GenStats ps;
+            target.generate_solo(long_ids, po, ps);
+            double pf_tps = ps.prefill_ms > 0 ? (1000.0 * ps.prompt_tokens / ps.prefill_ms) : 0.0;
+            std::printf("[9B-Prefill-pp%d] %d tok in %.1f ms -> %.1f tok/s\n",
+                        target_len, ps.prompt_tokens, ps.prefill_ms, pf_tps);
+            if (has_draft) {
+                Qwen35GenStats pds;
+                draft.generate_solo(long_ids, po, pds);
+                double d_tps = pds.prefill_ms > 0 ? (1000.0 * pds.prompt_tokens / pds.prefill_ms) : 0.0;
+                std::printf("[0.8B-Prefill-pp%d] %d tok in %.1f ms -> %.1f tok/s\n",
+                            target_len, pds.prompt_tokens, pds.prefill_ms, d_tps);
+            }
+            std::fflush(stdout);
+        }
         return 0;
     }
 

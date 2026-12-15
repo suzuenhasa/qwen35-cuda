@@ -151,7 +151,8 @@ private:
 
     int  max_ctx_          = 8192;
     bool keep_embd_on_gpu_ = false;
-    static constexpr int MAX_BATCH = 8;
+    static constexpr int MAX_BATCH     = 8;   // Speculative verify / rollback trace / logits batch
+    static constexpr int PREFILL_CHUNK = 512; // Turing FP16 Tensor-Core chunked prefill batch!
 
     cudaStream_t stream_ = nullptr;
 
